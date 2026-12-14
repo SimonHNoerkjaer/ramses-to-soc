@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.test-artifacts/
+*.soc
+*.soc.part
+*.soc.json
+*.log
+download.json
+.pipeline.lock

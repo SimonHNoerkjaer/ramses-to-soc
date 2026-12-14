@@ -1,0 +1,2 @@
+# Install the local project and its dependencies, including the bundled kernels.
+.

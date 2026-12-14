@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ramses-to-soc"
+version = "0.1.0"
+description = "Bounded ERDA RAMSES downloading and SOC density export"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {file = "LICENSE"}
+dependencies = ["numpy>=1.23,<2", "yt>=4.2,<5", "pyopencl>=2022.3"]
+
+[project.scripts]
+ramses-to-soc = "ramses_to_soc.pipeline:main"
+
+[tool.setuptools.packages.find]
+include = ["ramses_to_soc*"]
+
+[tool.setuptools.package-data]
+ramses_to_soc = ["kernels/*.c"]
