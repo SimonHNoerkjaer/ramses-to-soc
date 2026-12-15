@@ -53,7 +53,7 @@ ramses-to-soc --share 'https://sid.erda.dk/cgi-sid/ls.py?share_id=YOUR_SHARE_ID'
 ```
 
 By default, downloading and conversion take place under `OUTPUT/.work/raw/`
-and `OUTPUT/.work/soc/`. Final SOC files, receipts and logs are stored directly
+and `OUTPUT/.work/soc/`. Final SOC files and logs are stored directly
 under `OUTPUT`. No separate staging location is required.
 
 To stage on local temporary storage, add `--temp-dir`:
@@ -173,8 +173,6 @@ source, preventing adoption by a different invocation with another destination.
 Each snapshot produces:
 
 - `output_NNNNN.soc`: final SOC density hierarchy.
-- `output_NNNNN.soc.json`: completion receipt, source identity, original RAMSES
-  info text, unit/domain metadata, versions and code/kernel SHA256 hashes.
 - `logs/output_NNNNN.log`: unbuffered conversion output, appended on retry.
 - `logs/last_failure.json`: latest handled run failure, when writable.
 
@@ -192,15 +190,21 @@ Conversion writes `WORKSPACE/soc/output_NNNNN.soc.part`. It may contain intermed
 indices until the final density write finishes. After conversion returns,
 validation reads only the 20-byte header and one 4-byte count per level, using
 seeks to skip cell arrays. It checks dimensions, counts and exact file length.
-It does not scan densities or links. A completion receipt is written and the
+It does not scan densities or links. After conversion returns successfully, the
 temporary SOC is atomically renamed within SOC staging. The pipeline then copies
 it to `OUTPUT/output_NNNNN.soc.part`, flushes it, checks the same metadata and
-exact size, writes the permanent receipt, and atomically promotes the destination
+exact size, and atomically promotes the destination
 to `OUTPUT/output_NNNNN.soc`. It flushes the destination directory before raw
-and staged SOC cleanup. Publication requires a matching receipt and header;
+and staged SOC cleanup. Publication requires matching headers/counts/file lengths;
 no per-cell validation or additional full-file checksum scan is performed.
 
-Existing final outputs without valid receipts are refused for manual review.
+Existing `output_NNNNN.soc` files are recognized by the same lightweight file
+checks, including legacy files copied from an older workflow. No `.soc.json`
+sidecar is required, generated or copied. Existing sidecars are ignored and left
+untouched. A truncated or invalid SOC causes an error for manual review, rather
+than being silently skipped or overwritten. A `.part` file is never considered
+complete. Keep each simulation's SOC files in its own output directory: the
+binary header does not identify the simulation or ERDA source.
 The pipeline does not adopt nonempty raw directories without its manifest,
 overwrite completed SOC files, or clean up unowned workspaces or symlinked snapshots.
 Use dedicated staging storage. Share contents are assumed immutable between
@@ -215,8 +219,8 @@ as in the archived implementation. Refined levels contain octets of children.
 The root grid must be cubic. Signed int32 indexing limits still apply.
 
 Leaf values are **yt gas mass density**, exported as float32 without numerical
-rescaling. For standard yt RAMSES units this is g/cm^3; the actual field-unit
-string and length unit are recorded in the receipt. This is not automatically
+rescaling. For standard yt RAMSES units this is g/cm^3; the field-unit
+string and length unit are printed in the conversion log. This is not automatically
 n(H) or n(H2). Configure any number-density conversion explicitly in subsequent
 SOC processing, consistently with your physical assumptions. The SOC binary
 itself does not carry physical units. No refinement reduction, octant selection,

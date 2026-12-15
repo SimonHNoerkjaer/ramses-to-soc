@@ -55,7 +55,7 @@ def parse_args(argv=None):
     parser.add_argument("--share", help="ERDA share URL or share ID")
     parser.add_argument("--share-directory", default="", help="Parent directory of output_NNNNN inside the share")
     parser.add_argument("--temp-dir", type=Path, help="Dedicated workspace containing raw/ and soc/ (default: OUTPUT/.work)")
-    parser.add_argument("--output", type=Path, help="Final SOC files, metadata and logs")
+    parser.add_argument("--output", type=Path, help="Final SOC files and logs")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--snapshots", type=int, nargs="+", help="Explicit snapshot IDs")
     selection.add_argument("--range", type=int, nargs=2, metavar=("START", "END"), help="Inclusive range, ascending or descending")
@@ -105,24 +105,19 @@ def command(device):
     return [sys.executable, "-u", "-m", "ramses_to_soc.converter", "--platform", str(device[0]), "--device", str(device[1])]
 
 
-def completed(output, identifier, share_directory):
-    """Only a promoted SOC with its conversion receipt is resumable."""
-    receipt = output.with_suffix(".soc.json")
+def completed(output):
+    """Recognize full SOC files, including legacy exports without sidecars."""
     if not output.exists():
         return False
-    if not receipt.exists():
-        raise RuntimeError(f"Existing SOC has no completion receipt: {output}; inspect it before rerunning")
-    metadata = json.loads(receipt.read_text())
-    if metadata.get("erda") != {"share_id": identifier, "directory": share_directory}:
-        raise RuntimeError(f"Existing SOC has a different or incomplete source receipt: {output}")
-    if metadata["soc"] != inspect_soc(output):
-        raise RuntimeError(f"Existing SOC disagrees with completion receipt: {output}")
+    if not output.is_file() or output.suffix != ".soc":
+        return False
+    inspect_soc(output)
     return True
 
 
 def cleanup_snapshot(directory, scratch, output, identifier, share_directory):
     """Called only by a user-launched production run, after verified completion."""
-    if not completed(output, identifier, share_directory):
+    if not completed(output):
         raise RuntimeError("Refusing cleanup without a completed SOC export")
     if directory.is_symlink() or directory.resolve().parent != scratch.resolve() or directory.name != output.stem:
         raise RuntimeError("Refusing cleanup outside the dedicated snapshot directory")
@@ -160,12 +155,12 @@ def sync_directory(path):
 
 
 def publish_soc(staged, output, args):
-    """Keep the local SOC until its permanent copy and receipt are durable."""
-    if not completed(staged, args.identifier, args.share_directory):
+    """Keep the local SOC until its permanent copy is validated and durable."""
+    if not completed(staged):
         raise RuntimeError("Staged SOC is not complete")
-    metadata = json.loads(staged.with_suffix(".soc.json").read_text())
+    structure = inspect_soc(staged)
     if output.exists():
-        if not completed(output, args.identifier, args.share_directory) or inspect_soc(staged) != inspect_soc(output):
+        if not completed(output) or inspect_soc(staged) != inspect_soc(output):
             raise RuntimeError(f"Refusing to overwrite an existing SOC: {output}")
         raise FileExistsError(f"Destination already exists; restart the pipeline to skip it: {output}")
     if shutil.disk_usage(output.parent).free < staged.stat().st_size + args.min_free_gib * GIB:
@@ -175,17 +170,16 @@ def publish_soc(staged, output, args):
     shutil.copyfile(staged, temporary)
     with temporary.open("rb") as handle:
         os.fsync(handle.fileno())
-    if inspect_soc(temporary) != metadata["soc"]:
-        raise RuntimeError("Copied SOC metadata/size validation failed")
-    write_json(output.with_suffix(".soc.json"), metadata)
+    if inspect_soc(temporary) != structure:
+        raise RuntimeError("Copied SOC header/count/size validation failed")
     temporary.replace(output)
     sync_directory(output.parent)
-    if not completed(output, args.identifier, args.share_directory):
+    if not completed(output):
         raise RuntimeError("Permanent SOC failed completion checks")
 
 
 def remove_staged_soc(staged, output, args):
-    if not completed(output, args.identifier, args.share_directory):
+    if not completed(output):
         raise RuntimeError("Refusing staged SOC cleanup before permanent publication")
     for path in [staged, staged.with_suffix(".soc.json")]:
         if path.exists():
@@ -254,7 +248,7 @@ def cleanup_workspace(args):
         return False
     for staged in args.work_soc.glob("*.soc"):
         final = args.output / staged.name
-        if completed(staged, args.identifier, args.share_directory) and not completed(final, args.identifier, args.share_directory):
+        if completed(staged) and not completed(final):
             log(f"Retaining workspace: completed SOC has not reached permanent storage: {staged}")
             return False
     log(f"Removing pipeline workspace: {root}")
@@ -274,11 +268,8 @@ def convert(directory, output, device, args, stop):
         env = os.environ.copy()
         for key in ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"]:
             env[key] = str(args.cpu_threads)
-        # Source identity is attached by the worker before final promotion.
-        env["RAMSES_SOC_ERDA_ID"] = args.identifier
-        env["RAMSES_SOC_ERDA_DIRECTORY"] = args.share_directory
         staged = args.work_soc / output.name
-        if not completed(staged, args.identifier, args.share_directory):
+        if not completed(staged):
             last_report = time.monotonic()
             with (args.output / "logs" / f"{directory.name}.log").open("a") as handle:
                 handle.write(f"\n--- conversion started {time.ctime()} device={device} ---\n")
@@ -363,7 +354,7 @@ def process_snapshots(args):
         raise RuntimeError("Requested conversions exceed available/configured host RAM budget")
     for device in args.devices:
         subprocess.run(command(device) + ["--preflight"], check=True)
-    needs_download = any(not completed(args.output / f"output_{n:05d}.soc", args.identifier, args.share_directory) and not completed(args.work_soc / f"output_{n:05d}.soc", args.identifier, args.share_directory) for n in args.snapshots)
+    needs_download = any(not completed(args.output / f"output_{n:05d}.soc") and not completed(args.work_soc / f"output_{n:05d}.soc") for n in args.snapshots)
     if needs_download:
         check_space(args, len(args.devices))
     log(f"Preflight complete; {len(args.devices)} conversion slot(s), max staged={args.max_staged}; keep RAMSES={args.keep_ramses}")
@@ -383,7 +374,7 @@ def process_snapshots(args):
                 if stop.is_set():
                     raise RuntimeError("A conversion failed; stopping further downloads")
                 output = args.output / f"output_{snapshot:05d}.soc"
-                if completed(output, args.identifier, args.share_directory):
+                if completed(output):
                     directory = args.scratch / output.stem
                     if directory.exists() and not args.keep_ramses:
                         cleanup_snapshot(directory, args.scratch, output, args.identifier, args.share_directory)
@@ -397,7 +388,7 @@ def process_snapshots(args):
                 directory = args.scratch / output.stem
                 if directory.is_symlink():
                     raise ValueError("Snapshot scratch directory must not be a symlink")
-                if not completed(args.work_soc / output.name, args.identifier, args.share_directory):
+                if not completed(args.work_soc / output.name):
                     check_space(args, len(args.devices))
                     # Preserve both local conversion space and, when on the
                     # same filesystem, space for the permanent copy.

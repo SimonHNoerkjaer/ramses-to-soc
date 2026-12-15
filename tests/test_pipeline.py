@@ -1,7 +1,6 @@
 """Small synthetic fixtures only. Artifacts are retained; cleanup is mocked."""
 import io
 import json
-import os
 import struct
 import sys
 import tempfile
@@ -127,10 +126,9 @@ class TestPipeline(unittest.TestCase):
             self.assertFalse(output.exists())
             return {"density_units": "g/cm**3"}
         fake_ot = SimpleNamespace(YT2SOC_RAMSES=convert)
-        env = {"RAMSES_SOC_ERDA_ID": "abc", "RAMSES_SOC_ERDA_DIRECTORY": ""}
-        with patch.dict(sys.modules, {"ramses_to_soc.ot": fake_ot}), patch.object(converter, "preflight", return_value=False), patch("importlib.metadata.version", return_value="test"), patch.dict(os.environ, env):
+        with patch.dict(sys.modules, {"ramses_to_soc.ot": fake_ot}), patch.object(converter, "preflight", return_value=False):
             converter.main(["--platform", "0", "--device", "0", "--input", str(raw), "--output", str(output)])
-        self.assertTrue(pipeline.completed(output, "abc", ""))
+        self.assertTrue(pipeline.completed(output))
         with patch.object(pipeline.shutil, "rmtree") as cleanup:
             with self.assertRaises(FileNotFoundError):
                 pipeline.cleanup_snapshot(raw, self.root, output, "abc", "")
@@ -139,8 +137,7 @@ class TestPipeline(unittest.TestCase):
             pipeline.cleanup_snapshot(raw, self.root, output, "abc", "")
             cleanup.assert_called_once_with(raw)
         self.assertTrue(raw.exists())
-        with self.assertRaises(RuntimeError):
-            pipeline.completed(output, "different-share", "")
+        self.assertFalse(output.with_suffix(".soc.json").exists())
 
     def test_failed_conversion_keeps_partial_unpromoted(self):
         output = self.root / "output_00002.soc"
@@ -221,7 +218,6 @@ class TestPipeline(unittest.TestCase):
         (output / "logs").mkdir()
         staged = args.work_soc / "output_00001.soc"
         fixture_soc(staged)
-        write_json(staged.with_suffix(".soc.json"), {"erda": {"share_id": "abc", "directory": ""}, "soc": inspect_soc(staged)})
         return args, staged, output / staged.name
 
     def test_default_workspace_is_inside_output_and_removed(self):
@@ -233,17 +229,45 @@ class TestPipeline(unittest.TestCase):
         self.assertEqual(args.work_soc, args.output / ".work" / "soc")
         self.remove_tree.assert_called_once_with(args.workspace)
 
-    def test_publish_copies_receipt_and_keeps_source_until_cleanup(self):
+    def test_publish_without_sidecar_keeps_source_until_cleanup(self):
         args, staged, output = self.workspace_fixture()
         with patch.object(pipeline, "sync_directory") as sync:
             pipeline.publish_soc(staged, output, args)
             sync.assert_called_once_with(output.parent)
         self.assertEqual(output.read_bytes(), staged.read_bytes())
-        self.assertTrue(pipeline.completed(output, "abc", ""))
+        self.assertTrue(pipeline.completed(output))
+        self.assertFalse(output.with_suffix(".soc.json").exists())
         self.assertTrue(staged.exists())
         self.remove_file.assert_not_called()
         pipeline.remove_staged_soc(staged, output, args)
-        self.assertEqual(self.remove_file.call_count, 2)
+        self.assertEqual(self.remove_file.call_count, 1)
+
+    def test_existing_soc_without_sidecar_skips_processing(self):
+        args, staged, output = self.workspace_fixture()
+        fixture_soc(output)
+        with patch.object(pipeline, "available_memory", return_value=1024 * pipeline.GIB), patch.object(pipeline.subprocess, "run"), patch.object(pipeline.subprocess, "Popen") as launch, patch.object(pipeline, "download_snapshot") as download, patch.object(pipeline, "check_space") as space:
+            pipeline.run(args)
+            launch.assert_not_called()
+            download.assert_not_called()
+            space.assert_not_called()
+        self.assertFalse(output.with_suffix(".soc.json").exists())
+
+    def test_old_sidecar_is_ignored_and_untouched(self):
+        output = self.root / "output_00001.soc"
+        fixture_soc(output)
+        sidecar = output.with_suffix(".soc.json")
+        sidecar.write_text("old or invalid metadata")
+        self.assertTrue(pipeline.completed(output))
+        self.assertEqual(sidecar.read_text(), "old or invalid metadata")
+
+    def test_partial_and_truncated_files_are_not_complete(self):
+        partial = self.root / "output_00001.soc.part"
+        fixture_soc(partial)
+        self.assertFalse(pipeline.completed(partial))
+        output = self.root / "output_00001.soc"
+        output.write_bytes(b"truncated")
+        with self.assertRaises(ValueError):
+            pipeline.completed(output)
 
     def test_failed_copy_retains_workspace_and_staged_soc(self):
         args, staged, output = self.workspace_fixture()
@@ -312,7 +336,7 @@ class TestPipeline(unittest.TestCase):
             launch.assert_not_called()
             download.assert_not_called()
             space.assert_not_called()
-        self.assertTrue(pipeline.completed(output, "abc", ""))
+        self.assertTrue(pipeline.completed(output))
 
     def test_publication_flush_failure_keeps_staging(self):
         args, staged, output = self.workspace_fixture()
