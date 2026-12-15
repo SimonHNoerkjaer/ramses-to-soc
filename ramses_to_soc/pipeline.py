@@ -286,7 +286,7 @@ def convert(directory, output, device, args, stop):
                 with subprocess.Popen(command(device) + ["--input", str(directory), "--output", str(staged)], stdout=handle, stderr=subprocess.STDOUT, env=env) as process:
                     while process.poll() is None:
                         time.sleep(1)
-                        if time.monotonic() - last_report >= 30:
+                        if time.monotonic() - last_report >= 1800:
                             log(f"{directory.name}: converting on {device}; see logs/{directory.name}.log")
                             last_report = time.monotonic()
                     if process.returncode:
